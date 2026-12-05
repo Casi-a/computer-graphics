@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>인터랙티브 미니 태양계 - 진광</title>
+
+    <!-- Pass 1: Shadow Map 깊이 생성 셰이더 (광원 시점, 지구-달 계 전용) -->
+    <script id="shadow-vertex-shader" type="x-shader/x-vertex">
+        attribute vec3 vPosition;
+        uniform mat4 uLightMVP;
+        void main() {
+            gl_Position = uLightMVP * vec4(vPosition, 1.0);
+        }
+    </script>
+
+    <script id="shadow-fragment-shader" type="x-shader/x-fragment">
+        #ifdef GL_FRAGMENT_PRECISION_HIGH
+        precision highp float;
+        #else
+        precision mediump float;
+        #endif
+
+        // WebGL 1.0에서 확장 없이 24비트 깊이 정밀도를 얻기 위해 RGBA에 패킹
+        vec4 packDepth(float v) {
+            vec4 bitShift = vec4(1.0, 256.0, 65536.0, 16777216.0);
+            vec4 bitMask = vec4(1.0 / 256.0, 1.0 / 256.0, 1.0 / 256.0, 0.0);
+            vec4 comp = fract(v * bitShift);
+            comp -= comp.gbaa * bitMask;
+            return comp;
+        }
+
+        void main() {
+            gl_FragColor = packDepth(gl_FragCoord.z);
+        }
+    </script>
+
+    <!-- Pass 2: 메인 장면 셰이더 (조명 + Shadow Map PCF + 야경 + 블러드문 + 하늘돔) -->
+    <script id="vertex-shader" type="x-shader/x-vertex">
+        attribute vec3 vPosition;
+        attribute vec2 vTexCoord;
+
+        uniform mat4 uModelView;
+        uniform mat4 uProjection;
+        uniform mat3 uNormalMatrix;
+        uniform mat4 uLightMVP;
+
+        varying vec3 fPos;
+        varying vec3 fNormal;
+        varying vec2 fTexCoord;
+        varying vec4 fLightSpacePos;
+
+        void main() {
+            vec4 p = uModelView * vec4(vPosition, 1.0);
+            fPos = p.xyz;
+            // 단위 구이므로 위치 벡터가 곧 법선 벡터
+            fNormal = uNormalMatrix * vPosition;
+            fTexCoord = vTexCoord;
+            fLightSpacePos = uLightMVP * vec4(vPosition, 1.0);
+            gl_Position = uProjection * p;
+            gl_PointSize = 1.0 + vTexCoord.y;   // 별 크기 (점으로 그릴 때만 사용)
+        }
+    </script>
+
+    <script id="fragment-shader" type="x-shader/x-fragment">
+        #ifdef GL_FRAGMENT_PRECISION_HIGH
+        precision highp float;
+        #else
+        precision mediump float;
+        #endif
+
+        // 0: 조명 + 텍스처, 1: 자체 발광/고리/코로나, 2: 단색(궤도·지평선),
+        // 3: picking ID 색, 4: 별, 5: 지구 1인칭 하늘돔 그라데이션
+        uniform int uMode;
+        uniform sampler2D uTexture;
+        uniform sampler2D uNightTexture;
+        uniform sampler2D uShadowMap;
+        uniform vec4 uColor;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uLightPos;      // 눈 좌표계 기준 태양 위치
+        uniform float uShininess;
+        uniform float uStarAlpha;
+        uniform bool uHighlight;
+        uniform bool uReceiveShadow;
+        uniform bool uHasNight;
+        uniform bool uAtmosphere;
+        uniform bool uBloodMoon;
+
+        varying vec3 fPos;
+        varying vec3 fNormal;
+        varying vec2 fTexCoord;
+        varying vec4 fLightSpacePos;
+
+        float unpackDepth(vec4 rgba) {
+            const vec4 bitShift = vec4(1.0, 1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0);
+            return dot(rgba, bitShift);
+        }
+
+        // 3x3 PCF (Percentage-Closer Filtering)로 부드러운 그림자 경계 계산
+        float calcShadow(vec4 lightSpacePos, float bias) {
+            vec3 proj = lightSpacePos.xyz / lightSpacePos.w;
+            proj = proj * 0.5 + 0.5;
+            if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) {
+                return 1.0;
+            }
+            float texel = 1.0 / 1024.0;
+            float lit = 0.0;
+            for (int x = -1; x <= 1; x++) {
+                for (int y = -1; y <= 1; y++) {
+                    float d = unpackDepth(texture2D(uShadowMap, proj.xy + vec2(float(x), float(y)) * texel));
+                    lit += (proj.z - bias <= d) ? 1.0 : 0.0;
+                }
+            }
+            return lit / 9.0;
+        }
+
+        void main() {
+            if (uMode == 5) {
+                // 1인칭 하늘돔: 지평선(t=0)에서 천정(t=1)으로 부드럽게 그라데이션
+                float t = pow(clamp(fTexCoord.y, 0.0, 1.0), 0.55);
+                gl_FragColor = vec4(mix(uSkyHorizon, uSkyZenith, t), 1.0);
+                return;
+            }
+            if (uMode == 4) {
+                // 별: 텍스처 좌표 s에 밝기를 담아 보낸다
+                gl_FragColor = vec4(vec3(fTexCoord.x), uStarAlpha);
+                return;
+            }
+            if (uMode >= 2) {
+                gl_FragColor = uColor;
+                return;
+            }
+
+            vec4 tex = texture2D(uTexture, fTexCoord);
+            if (uMode == 1) {
+                gl_FragColor = tex * uColor;
+                return;
+            }
+
+            // 수정 Phong 모델 (중간 벡터 H 사용)
+            vec3 N = normalize(fNormal);
+            vec3 L = normalize(uLightPos - fPos);
+            vec3 E = normalize(-fPos);
+            vec3 H = normalize(L + E);
+
+            float Kd = max(dot(L, N), 0.0);
+            float Ks = pow(max(dot(N, H), 0.0), uShininess);
+            if (Kd == 0.0) Ks = 0.0;
+
+            float shadow = 1.0;
+            if (uReceiveShadow) {
+                float bias = max(0.015 * (1.0 - Kd), 0.005);
+                shadow = calcShadow(fLightSpacePos, bias);
+            }
+
+            vec3 ambient = 0.06 * tex.rgb;
+            vec3 diffuse = Kd * shadow * tex.rgb;
+            vec3 specular = 0.25 * Ks * shadow * vec3(1.0);
+            vec3 color = ambient + diffuse + specular;
+
+            // 개기월식(블러드문): 지구 대기를 통과해 굴절된 붉은 빛이 달 그림자 면을 물들인다
+            if (uBloodMoon && shadow < 1.0) {
+                vec3 blood = tex.rgb * vec3(0.62, 0.14, 0.04) * (0.25 + 0.75 * Kd);
+                color = mix(blood, color, shadow);
+            }
+
+            // 지구 멀티텍스처: 밤면 및 일식 그림자 내부에서 도시 불빛 점등
+            if (uHasNight) {
+                float darkness = 1.0 - smoothstep(0.0, 0.28, Kd * shadow);
+                vec3 nightCol = texture2D(uNightTexture, fTexCoord).rgb;
+                color += nightCol * darkness * 1.15;
+            }
+
+            // 지구 대기 산란 효과 (Fresnel 림 글로우)
+            if (uAtmosphere) {
+                float rim = 1.0 - max(dot(N, E), 0.0);
+                float daySide = smoothstep(-0.15, 0.35, dot(L, N));
+                color += vec3(0.25, 0.58, 1.0) * pow(rim, 3.0) * (0.12 + 0.88 * daySide);
+            }
+
+            // 선택된 행성: 가장자리 하이라이트
+            if (uHighlight) {
+                float rim = 1.0 - max(dot(N, E), 0.0);
+                color += vec3(0.3, 0.6, 1.0) * pow(rim, 2.0);
+            }
+
+            gl_FragColor = vec4(color, 1.0);
+        }
+    </script>
+
+    <!-- Shadow Map 깊이 버퍼 디버그 미리보기(PiP) 셰이더 -->
+    <script id="debug-vertex-shader" type="x-shader/x-vertex">
+        attribute vec2 vPosition;
+        varying vec2 fTexCoord;
+        void main() {
+            fTexCoord = vPosition * 0.5 + 0.5;
+            gl_Position = vec4(vPosition, 0.0, 1.0);
+        }
+    </script>
+
+    <script id="debug-fragment-shader" type="x-shader/x-fragment">
+        #ifdef GL_FRAGMENT_PRECISION_HIGH
+        precision highp float;
+        #else
+        precision mediump float;
+        #endif
+
+        uniform sampler2D uShadowMap;
+        varying vec2 fTexCoord;
+
+        float unpackDepth(vec4 rgba) {
+            const vec4 bitShift = vec4(1.0, 1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0);
+            return dot(rgba, bitShift);
+        }
+
+        void main() {
+            float d = unpackDepth(texture2D(uShadowMap, fTexCoord));
+            vec3 col = (d >= 0.999) ? vec3(0.06, 0.07, 0.1) : vec3(clamp(1.15 - d * 1.1, 0.15, 1.0));
+            if (fTexCoord.x < 0.015 || fTexCoord.x > 0.985 || fTexCoord.y < 0.015 || fTexCoord.y > 0.985) {
+                col = vec3(0.45, 0.65, 0.95);
+            }
+            gl_FragColor = vec4(col, 1.0);
+        }
+    </script>
+
+    <style>
+        html, body { margin: 0; height: 100%; background: #000; color: #ddd;
+                     font-family: "Malgun Gothic", sans-serif; font-size: 14px; }
+        body { display: flex; }
+        #gl-canvas { flex: 1; min-width: 0; height: 100%; display: block; cursor: grab; }
+        #panel { width: 250px; padding: 16px; background: #15171c; overflow-y: auto; }
+        #panel h2 { font-size: 16px; margin: 0 0 12px; }
+        #panel h3 { font-size: 14px; margin: 18px 0 8px; color: #9ab; }
+        .row { margin: 8px 0; }
+        button { margin: 2px 4px 2px 0; cursor: pointer; }
+        .preset-btn { display: block; width: 100%; text-align: left; padding: 6px 10px;
+                      margin: 4px 0; background: #222631; color: #e2e8f0;
+                      border: 1px solid #353c4d; border-radius: 4px; font-size: 13px; }
+        .preset-btn:hover { background: #2d3342; }
+        .preset-btn.active { background: #29466e; border-color: #5b93db; color: #fff; }
+        input[type=range] { width: 100%; }
+        #info td { padding: 2px 6px 2px 0; vertical-align: top; }
+        #info td:first-child { color: #889; white-space: nowrap; }
+        #fps { position: fixed; left: 8px; top: 8px; color: #8f8; font-family: monospace; pointer-events: none; }
+        #surface-hud { position: fixed; left: 50%; top: 10px; transform: translateX(calc(-50% - 125px));
+                       display: none; padding: 6px 14px; background: rgba(10, 14, 22, 0.72);
+                       border: 1px solid rgba(130, 170, 230, 0.35); border-radius: 6px;
+                       color: #dce8ff; font-family: monospace; font-size: 12px;
+                       text-align: center; line-height: 1.5; pointer-events: none; white-space: nowrap; }
+        #surface-hud .sub { color: #90a4c0; font-size: 11px; font-family: "Malgun Gothic", sans-serif; }
+        #shadow-label { position: fixed; left: 16px; bottom: 204px; display: none;
+                        color: #9ec5fe; font-family: monospace; font-size: 12px;
+                        text-shadow: 0 1px 3px #000; pointer-events: none; }
+        .hint { color: #778; font-size: 12px; line-height: 1.5; }
+    </style>
+</head>
+<body>
+    <canvas id="gl-canvas">
+        브라우저가 HTML5 canvas 요소를 지원하지 않습니다.
+    </canvas>
+    <div id="fps">FPS: -</div>
+    <div id="surface-hud">
+        <div id="hud-main"></div>
+        <div class="sub">WASD: 지표 걷기 · 드래그: 360° 둘러보기 · 휠: 망원경 줌</div>
+    </div>
+    <div id="shadow-label">Shadow Map (Earth-Moon)</div>
+
+    <div id="panel">
+        <h2>미니 태양계</h2>
+
+        <div class="row">
+            시간 배속: <span id="speed-label">1.0</span>배
+            <input id="speed" type="range" min="0.05" max="10" step="0.05" value="1">
+        </div>
+        <div class="row">
+            <button id="pause">일시정지</button>
+            <button id="reset-camera">카메라 초기화</button>
+        </div>
+        <div class="row">
+            <label><input id="show-orbits" type="checkbox" checked> 궤도선 표시</label>
+        </div>
+        <div class="row">
+            <label><input id="follow" type="checkbox"> 선택한 행성 따라가기</label>
+        </div>
+        <div class="row">
+            <label><input id="show-shadowmap" type="checkbox"> Shadow Map 미리보기</label>
+        </div>
+
+        <h3>천체 현상 프리셋</h3>
+        <button id="preset-eclipse-space" class="preset-btn">개기일식 (우주 시점)</button>
+        <button id="preset-eclipse-surface" class="preset-btn">개기일식 (지구 표면)</button>
+        <button id="preset-lunar-surface" class="preset-btn">개기월식 · 블러드문 (지구 표면)</button>
+
+        <h3>선택한 천체</h3>
+        <div id="info" class="hint">행성을 클릭하세요.</div>
+
+        <h3>조작법</h3>
+        <div class="hint">
+            드래그: 시점 회전 / 360° 둘러보기<br>
+            휠: 확대·축소 / 망원경 줌<br>
+            WASD: 지구 지표 걷기 (1인칭)<br>
+            클릭: 천체 선택
+        </div>
+    </div>
+
+    <script src="MV.js"></script>
+    <script src="initShaders.js"></script>
+    <script src="textures.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>
